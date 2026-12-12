@@ -1,0 +1,108 @@
+rules_version = '2';
+// JK Profix Stock — Firestore security rules
+// 1. Replace niketsharma45@gmail.com below with the same email you put in firebase-config.js (lower case).
+// 2. Firebase console → Firestore Database → Rules → paste this whole file → Publish.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null && request.auth.token.email_verified == true; }
+    function email()    { return request.auth.token.email.lower(); }
+    function isOwner()  { return signedIn() && email() == "niketsharma45@gmail.com"; }
+    function memberPath() { return /databases/$(database)/documents/members/$(email()); }
+    function role() {
+      return isOwner() ? 'admin'
+        : (signedIn() && exists(memberPath()) ? get(memberPath()).data.role : 'none');
+    }
+    function isAdmin()  { return role() == 'admin'; }
+    function isSup()    { return role() in ['admin', 'supervisor']; }
+    function isStaff()  { return role() in ['admin', 'supervisor', 'scanner']; }
+    function isReader() { return role() in ['admin', 'supervisor', 'scanner', 'viewer']; }
+    // Maintenance: only the Admin can change anything while it is on
+    function appOpen() {
+      let cfg = /databases/$(database)/documents/config/app;
+      return isAdmin() || !exists(cfg) || get(cfg).data.get('maintenance', false) != true;
+    }
+    function onlyKeys(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+
+    // Team: each person may read their own entry; only the Admin manages the list
+    match /members/{e} {
+      allow read: if signedIn() && (e == email() || isAdmin());
+      allow write: if isAdmin() && e != "niketsharma45@gmail.com";
+    }
+
+    match /config/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    // Products: only Supervisor/Admin create, edit and link codes (stops duplicates)
+    match /products/{id} {
+      allow read: if isReader();
+      allow create: if isSup() && appOpen() && request.resource.data.name is string && request.resource.data.name.size() > 0;
+      allow update: if isSup() && appOpen();
+      allow delete: if isAdmin();
+    }
+
+    // Dealers: Supervisor/Admin manage them; Scanners may only fill in a phone,
+    // add a remembered customer and stamp the last stock-out time.
+    match /dealers/{id} {
+      allow read: if isReader();
+      allow create: if isSup() && appOpen()
+        && request.resource.data.name is string && request.resource.data.name.size() > 0;
+      allow update: if appOpen() && (isSup() || (isStaff() && onlyKeys(['phone', 'customers', 'lastOut', 'updated'])));
+      allow delete: if isAdmin();
+    }
+
+    // Clients for self consumption: same as dealers, plus the last rate per product
+    match /clients/{id} {
+      allow read: if isReader();
+      allow create: if isSup() && appOpen()
+        && request.resource.data.name is string && request.resource.data.name.size() > 0;
+      allow update: if appOpen() && (isSup() || (isStaff() && onlyKeys(['phone', 'customers', 'lastOut', 'updated', 'rates'])));
+      allow delete: if isAdmin();
+    }
+
+    match /vehicles/{id} {
+      allow read: if isReader();
+      allow create, update: if isStaff() && appOpen();
+      allow delete: if isAdmin();
+    }
+
+    match /depots/{id} {
+      allow read: if isReader();
+      allow write: if isAdmin();
+    }
+
+    // Stock can never go below zero. A stock-out that would make any product
+    // negative is refused by the server, even if two phones save at once.
+    match /stock/{id} {
+      allow read: if isReader();
+      allow create, update: if isStaff() && appOpen()
+        && request.resource.data.qty is number && request.resource.data.qty >= 0;
+      allow delete: if isAdmin();
+    }
+
+    // Entries: stock-in, dealer stock-out and self consumption by staff; stock edits (opening stock, damage, returns) by Admin only
+    match /entries/{id} {
+      allow read: if isReader();
+      allow create: if isStaff() && appOpen()
+        && request.resource.data.by == email()
+        && request.resource.data.type in ['in', 'out', 'adj']
+        && request.resource.data.items is list && request.resource.data.items.size() > 0
+        && (request.resource.data.type != 'adj' || (isAdmin() && request.resource.data.reason is string && request.resource.data.reason.size() > 0))
+        && (request.resource.data.type != 'out' || (
+              request.resource.data.kind in ['dealer', 'self']
+              && request.resource.data.dealerId is string
+              && ((request.resource.data.kind == 'dealer' && exists(/databases/$(database)/documents/dealers/$(request.resource.data.dealerId)))
+                  || (request.resource.data.kind == 'self' && exists(/databases/$(database)/documents/clients/$(request.resource.data.dealerId))
+                      && request.resource.data.value is number && request.resource.data.value > 0))
+              && request.resource.data.phone is string && request.resource.data.phone.matches('^[6-9][0-9]{9}$')
+              && request.resource.data.customer is string && request.resource.data.customer.size() > 0
+              && request.resource.data.via in ['Own vehicle', 'Transporter', 'Courier', 'Customer pickup', 'Hand delivery']
+              && (!(request.resource.data.via in ['Own vehicle', 'Transporter'])
+                  || (request.resource.data.vehicle is string && request.resource.data.vehicle.size() > 0))));
+      allow update: if false;
+      allow delete: if isAdmin();
+    }
+  }
+}
